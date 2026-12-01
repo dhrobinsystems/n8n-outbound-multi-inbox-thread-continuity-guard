@@ -68,6 +68,8 @@ Outbound teams scaling across multiple sending inboxes, SDR seats, and sequencin
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### 1. Triggers
 - **`Webhook Outbound Event` (`n8n-nodes-base.webhook`)**: Receives real-time outbound send/dispatch events from Smartlead, Instantly, or an upstream router at `/webhook/outbound-thread-continuity-guard`.
 - **`Scheduled Reconciliation Sweep` (`n8n-nodes-base.scheduleTrigger`)**: Runs every 15 minutes to support periodic health/reconciliation runs and keep state maintenance active even during quiet webhook windows.
