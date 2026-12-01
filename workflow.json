@@ -1,0 +1,530 @@
+{
+  "name": "n8n-outbound-multi-inbox-thread-continuity-guard",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "outbound-thread-continuity-guard",
+        "responseMode": "lastNode",
+        "options": {
+          "rawBody": false
+        }
+      },
+      "id": "1001-webhook-trigger",
+      "name": "Webhook Outbound Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1120,
+        140
+      ],
+      "webhookId": "outbound-thread-continuity-guard-v1"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "1002-schedule-trigger",
+      "name": "Scheduled Reconciliation Sweep",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1120,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Normalize inbound webhook or scheduled sweep items into a canonical envelope\nconst staticData = $getWorkflowStaticData('global');\nstaticData.recentOutreachIndex = staticData.recentOutreachIndex || {};\nstaticData.idempotencyLedger = staticData.idempotencyLedger || {};\n\nconst envVars = $env || {};\nconst config = {\n  lookbackDays: Number.parseInt(envVars.CONTINUITY_WINDOW_DAYS || '30', 10) || 30,\n  dryRun: String(envVars.DRY_RUN || 'true').toLowerCase() === 'true',\n  strictSameSenderExempt: String(envVars.ALLOW_SAME_SENDER_SAME_CAMPAIGN || 'false').toLowerCase() === 'true',\n  maxBatchSize: Number.parseInt(envVars.MAX_BATCH_SIZE || '100', 10) || 100,\n  slackChannel: envVars.SLACK_ALERT_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME',\n  smartleadApiUrl: envVars.SMARTLEAD_API_BASE_URL || 'https://api.smartlead.example/api/v1',\n  instantlyApiUrl: envVars.INSTANTLY_API_BASE_URL || 'https://api.instantly.example/api/v2',\n  enableHistoricalPoll: String(envVars.ENABLE_HISTORICAL_POLL || 'false').toLowerCase() === 'true'\n};\n\nconst freeEmailDomains = new Set([\n  'gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com',\n  'yahoo.com', 'ymail.com', 'icloud.com', 'me.com', 'mac.com', 'aol.com', 'proton.me',\n  'protonmail.com', 'zoho.com', 'gmx.com', 'yandex.com', 'fastmail.com'\n]);\n\nfunction extractRootDomain(rawDomainOrEmail) {\n  if (!rawDomainOrEmail || typeof rawDomainOrEmail !== 'string') return '';\n  let value = rawDomainOrEmail.trim().toLowerCase();\n  if (value.includes('@')) {\n    value = value.split('@').pop() || '';\n  }\n  value = value.replace(/^https?:\\/\\//, '').split('/')[0].split(':')[0].replace(/^www\\./, '');\n  const parts = value.split('.').filter(Boolean);\n  if (parts.length < 2) return value;\n  const twoPartTlds = new Set(['co.uk', 'com.au', 'co.nz', 'co.jp', 'com.br', 'co.in', 'gov.uk', 'ac.uk']);\n  const tailTwo = parts.slice(-2).join('.');\n  if (parts.length >= 3 && twoPartTlds.has(tailTwo)) {\n    return parts.slice(-3).join('.');\n  }\n  return tailTwo;\n}\n\nconst normalizedItems = [];\nconst items = $input.all().slice(0, config.maxBatchSize);\n\nfor (const item of items) {\n  const body = item.json?.body && typeof item.json.body === 'object' ? item.json.body : item.json;\n  const sourceTrigger = body?.source || (body?.event_type ? 'webhook' : 'schedule_sweep');\n\n  if (sourceTrigger === 'schedule_sweep' && !body?.prospect_email && !body?.domain) {\n    normalizedItems.push({\n      json: {\n        mode: 'reconcile_only',\n        config,\n        timestamp: new Date().toISOString()\n      }\n    });\n    continue;\n  }\n\n  const prospectEmail = String(body?.prospect_email || body?.email || body?.lead_email || '').trim().toLowerCase();\n  const senderEmail = String(body?.sender_email || body?.from_email || body?.sdr_email || '').trim().toLowerCase();\n  const campaignId = String(body?.campaign_id || body?.sequence_id || 'unknown_campaign').trim();\n  const campaignName = String(body?.campaign_name || body?.sequence_name || campaignId).trim();\n  const platform = String(body?.platform || body?.provider || 'smartlead').trim().toLowerCase();\n  const eventId = String(\n    body?.event_id ||\n    body?.message_id ||\n    `${platform}:${campaignId}:${prospectEmail}:${senderEmail}:${body?.sent_at || body?.timestamp || 'no_ts'}`\n  ).trim();\n\n  const sentAtRaw = body?.sent_at || body?.timestamp || body?.created_at || new Date().toISOString();\n  const sentAtMs = Number.isNaN(Date.parse(sentAtRaw)) ? Date.now() : Date.parse(sentAtRaw);\n  const sentAtIso = new Date(sentAtMs).toISOString();\n\n  const rawDomain = body?.company_domain || body?.domain || prospectEmail.split('@')[1] || '';\n  const rootDomain = extractRootDomain(rawDomain);\n  const isFreeDomain = !rootDomain || freeEmailDomains.has(rootDomain);\n\n  normalizedItems.push({\n    json: {\n      mode: 'evaluate_event',\n      event_id: eventId,\n      platform,\n      campaign_id: campaignId,\n      campaign_name: campaignName,\n      sender_email: senderEmail || 'unassigned_sdr@example.invalid',\n      prospect_email: prospectEmail,\n      root_domain: rootDomain,\n      is_free_domain: isFreeDomain,\n      sent_at: sentAtIso,\n      sent_at_ms: sentAtMs,\n      raw_payload: body,\n      config\n    }\n  });\n}\n\nreturn normalizedItems;"
+      },
+      "id": "1003-normalize-config",
+      "name": "Normalize Event & Load Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -840,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-is-evaluate",
+              "leftValue": "={{ $json.mode }}",
+              "rightValue": "evaluate_event",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-not-free-domain",
+              "leftValue": "={{ $json.is_free_domain }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-has-prospect",
+              "leftValue": "={{ $json.prospect_email }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1004-validate-corporate-event",
+      "name": "Validate Corporate Outbound Event",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [
+        -580,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-poll-enabled",
+              "leftValue": "={{ $json.config.enableHistoricalPoll }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1005-check-historical-poll",
+      "name": "Historical Provider Poll Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -320,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.platform === 'instantly' ? ($json.config.instantlyApiUrl + '/campaigns/' + $json.campaign_id + '/analytics') : ($json.config.smartleadApiUrl + '/campaigns/' + $json.campaign_id + '/statistics') }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Continuity-Guard-Dry-Run",
+              "value": "={{ String($json.config.dryRun) }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000,
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "1006-poll-provider-history",
+      "name": "Poll Campaign History (Retry Backoff)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -60,
+        120
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Evaluate 30-day multi-inbox / multi-campaign thread continuity at the root domain level\nconst staticData = $getWorkflowStaticData('global');\nstaticData.recentOutreachIndex = staticData.recentOutreachIndex || {};\nstaticData.idempotencyLedger = staticData.idempotencyLedger || {};\n\nconst nowMs = Date.now();\nconst results = [];\n\nfor (const item of $input.all()) {\n  const data = item.json;\n  const cfg = data.config || { lookbackDays: 30, dryRun: true, strictSameSenderExempt: false };\n  const windowMs = (cfg.lookbackDays || 30) * 24 * 60 * 60 * 1000;\n  const cutoffMs = nowMs - windowMs;\n\n  // Prune expired records outside the continuity window\n  for (const [domainKey, entries] of Object.entries(staticData.recentOutreachIndex)) {\n    const activeEntries = (Array.isArray(entries) ? entries : []).filter((e) => (e.sent_at_ms || 0) >= cutoffMs);\n    if (activeEntries.length > 0) {\n      staticData.recentOutreachIndex[domainKey] = activeEntries;\n    } else {\n      delete staticData.recentOutreachIndex[domainKey];\n    }\n  }\n\n  // Prune stale idempotency entries older than 7 days\n  const ledgerCutoffMs = nowMs - (7 * 24 * 60 * 60 * 1000);\n  for (const [evKey, evMeta] of Object.entries(staticData.idempotencyLedger)) {\n    if ((evMeta?.seen_at_ms || 0) < ledgerCutoffMs) {\n      delete staticData.idempotencyLedger[evKey];\n    }\n  }\n\n  const domain = data.root_domain;\n  const existingDomainEvents = Array.isArray(staticData.recentOutreachIndex[domain]) ? staticData.recentOutreachIndex[domain] : [];\n  const priorInWindow = existingDomainEvents.filter((e) => (e.sent_at_ms || 0) >= cutoffMs);\n\n  const conflictingContacts = priorInWindow.filter((e) => {\n    const differentProspect = e.prospect_email && e.prospect_email !== data.prospect_email;\n    const differentSenderOrCampaign = e.sender_email !== data.sender_email || e.campaign_id !== data.campaign_id;\n    if (!differentProspect) return false;\n    if (cfg.strictSameSenderExempt && !differentSenderOrCampaign) return false;\n    return differentSenderOrCampaign || differentProspect;\n  });\n\n  const duplicateEvent = Boolean(staticData.idempotencyLedger[data.event_id]);\n  const isCollision = !duplicateEvent && conflictingContacts.length > 0;\n\n  const latestPrior = conflictingContacts.length > 0\n    ? conflictingContacts.sort((a, b) => (b.sent_at_ms || 0) - (a.sent_at_ms || 0))[0]\n    : null;\n\n  const daysSincePrior = latestPrior\n    ? Number(((data.sent_at_ms - latestPrior.sent_at_ms) / (24 * 60 * 60 * 1000)).toFixed(2))\n    : null;\n\n  const newEntry = {\n    event_id: data.event_id,\n    platform: data.platform,\n    campaign_id: data.campaign_id,\n    campaign_name: data.campaign_name,\n    sender_email: data.sender_email,\n    prospect_email: data.prospect_email,\n    sent_at: data.sent_at,\n    sent_at_ms: data.sent_at_ms\n  };\n\n  // Record event in domain index and idempotency ledger\n  if (!duplicateEvent) {\n    staticData.idempotencyLedger[data.event_id] = {\n      seen_at_ms: nowMs,\n      domain,\n      collision_detected: isCollision\n    };\n    const updatedList = [...existingDomainEvents, newEntry].slice(-250);\n    staticData.recentOutreachIndex[domain] = updatedList;\n  }\n\n  const guardAction = duplicateEvent\n    ? 'SKIP_DUPLICATE_EVENT'\n    : isCollision\n      ? (cfg.dryRun ? 'DRY_RUN_ALERT_COLLISION' : 'BLOCK_AND_ALERT_COLLISION')\n      : 'ALLOW_CONTINUITY_OK';\n\n  results.push({\n    json: {\n      ...data,\n      duplicate_event: duplicateEvent,\n      collision_detected: isCollision,\n      guard_action: guardAction,\n      window_days: cfg.lookbackDays,\n      prior_touches_in_window: priorInWindow.length,\n      conflicting_touch_count: conflictingContacts.length,\n      days_since_prior_touch: daysSincePrior,\n      prior_touch: latestPrior,\n      evaluated_at: new Date(nowMs).toISOString(),\n      summary_line: isCollision\n        ? `[COLLISION] Domain ${domain}: ${data.sender_email} (${data.platform}/${data.campaign_id}) -> ${data.prospect_email} conflicts with prior touch to ${latestPrior.prospect_email} by ${latestPrior.sender_email} (${daysSincePrior}d ago)`\n        : `[OK] Domain ${domain}: ${data.prospect_email} (${guardAction})`\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "1007-evaluate-continuity",
+      "name": "Evaluate 30-Day Domain Continuity",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-collision-detected",
+              "leftValue": "={{ $json.collision_detected }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1008-route-collision",
+      "name": "Collision Detected?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        480,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-dry-run-gate",
+              "leftValue": "={{ $json.config.dryRun }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1009-live-mutation-gate",
+      "name": "Live Enforcement Enabled (Not Dry-Run)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        740,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.platform === 'instantly' ? ($json.config.instantlyApiUrl + '/leads/pause') : ($json.config.smartleadApiUrl + '/campaigns/' +$json.campaign_id + '/leads/pause') }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Continuity-Guard-Action",
+              "value": "PAUSE_CONFLICTING_LEAD"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ prospect_email: $json.prospect_email, root_domain: $json.root_domain, campaign_id:$json.campaign_id, reason: 'domain_30d_continuity_collision' }) }}",
+        "options": {
+          "timeout": 10000,
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "1010-pause-conflicting-lead",
+      "name": "Pause Conflicting Lead in Campaign",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        40
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $json.config.slackChannel }}"
+        },
+        "text": "={{ ($json.config.dryRun ? '[DRY-RUN] ' : '[ALERT] ') + 'Multi-Inbox Domain Continuity Collision on `' + $json.root_domain + '` (' + $json.window_days + 'd window)\\n• New Touch: `' + $json.prospect_email + '` via `' + $json.sender_email + '` (' + $json.platform + ' / `' + $json.campaign_name + '` at ' + $json.sent_at + ')\\n• Prior Touch: `' + ($json.prior_touch ? $json.prior_touch.prospect_email : 'n/a') + '` via `' + ($json.prior_touch ? $json.prior_touch.sender_email : 'n/a') + '` (' + ($json.prior_touch ? $json.prior_touch.platform + ' / ' + $json.prior_touch.campaign_name : 'n/a') + ', ' +$json.days_since_prior_touch + ' days ago)\\n• Guard Action: `' + $json.guard_action + '`' }}",
+        "otherOptions": {}
+      },
+      "id": "1011-notify-slack-collision",
+      "name": "Alert Slack on Domain Collision",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1260,
+        120
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Assemble structured audit & execution summary report\nconst items = $input.all().map((i) => i.json);\nconst collisions = items.filter((i) => i.collision_detected);\nconst allowed = items.filter((i) => !i.collision_detected && !i.duplicate_event);\nconst duplicates = items.filter((i) => i.duplicate_event);\n\nreturn [\n  {\n    json: {\n      status: 'completed',\n      generated_at: new Date().toISOString(),\n      total_evaluated: items.length,\n      collisions_detected: collisions.length,\n      allowed_touches: allowed.length,\n      duplicate_events_skipped: duplicates.length,\n      dry_run_active: items[0]?.config?.dryRun ?? true,\n      items\n    }\n  }\n];"
+      },
+      "id": "1012-build-audit-report",
+      "name": "Build Continuity Audit Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Outbound Multi-Inbox Thread Continuity Guard\n\nPrevents double-outreach collisions when multiple SDR inboxes or separate Smartlead / Instantly campaigns target different contacts at the same corporate root domain within a rolling 30-day window.\n\n**Safe Defaults:**\n- `DRY_RUN=true` by default: logs & alerts collisions without mutating campaign lead state.\n- Filters out free webmail domains (`gmail.com`, `outlook.com`, `yahoo.com`, etc.).\n- Deduplicates replay events via an in-workflow idempotency ledger.",
+        "height": 220,
+        "width": 360
+      },
+      "id": "1013-sticky-overview",
+      "name": "Sticky Note: Workflow Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1140,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Safety Gate & Go-Live Checklist\n\n1. Test with `DRY_RUN=true` using synthetic events (`example.invalid` / `zzz_TEST_`).\n2. Verify Slack channel routing (`YOUR_SLACK_CHANNEL_NAME`) and credential binding (`YOUR_SLACK_CREDENTIAL`).\n3. Set `DRY_RUN=false` only after validating collision accuracy and provider API endpoints.",
+        "height": 190,
+        "width": 350
+      },
+      "id": "1014-sticky-safety",
+      "name": "Sticky Note: Dry-Run & Live Gate",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        720,
+        -160
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook Outbound Event": {
+      "main": [
+        [
+          {
+            "node": "Normalize Event & Load Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scheduled Reconciliation Sweep": {
+      "main": [
+        [
+          {
+            "node": "Normalize Event & Load Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Event & Load Config": {
+      "main": [
+        [
+          {
+            "node": "Validate Corporate Outbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Corporate Outbound Event": {
+      "main": [
+        [
+          {
+            "node": "Historical Provider Poll Enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Historical Provider Poll Enabled?": {
+      "main": [
+        [
+          {
+            "node": "Poll Campaign History (Retry Backoff)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Evaluate 30-Day Domain Continuity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Poll Campaign History (Retry Backoff)": {
+      "main": [
+        [
+          {
+            "node": "Evaluate 30-Day Domain Continuity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate 30-Day Domain Continuity": {
+      "main": [
+        [
+          {
+            "node": "Collision Detected?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collision Detected?": {
+      "main": [
+        [
+          {
+            "node": "Live Enforcement Enabled (Not Dry-Run)?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Continuity Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Live Enforcement Enabled (Not Dry-Run)?": {
+      "main": [
+        [
+          {
+            "node": "Pause Conflicting Lead in Campaign",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Slack on Domain Collision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pause Conflicting Lead in Campaign": {
+      "main": [
+        [
+          {
+            "node": "Alert Slack on Domain Collision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Slack on Domain Collision": {
+      "main": [
+        [
+          {
+            "node": "Build Continuity Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "1.0.0",
+  "meta": {
+    "instanceId": "YOUR_N8N_INSTANCE_ID"
+  },
+  "tags": [
+    {
+      "name": "outbound-ops"
+    },
+    {
+      "name": "thread-continuity"
+    },
+    {
+      "name": "smartlead-instantly"
+    }
+  ]
+}

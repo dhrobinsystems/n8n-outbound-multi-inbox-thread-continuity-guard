@@ -1,0 +1,26 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*
+*secret*
+
+# n8n local exports / runtime artifacts
+.n8n/
+*.sqlite
+*.sqlite-journal
+
+# Test & coverage outputs
+coverage/
+test-results/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
